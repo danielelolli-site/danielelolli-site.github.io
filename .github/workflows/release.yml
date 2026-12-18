@@ -1,0 +1,129 @@
+# Crea una release e pubblica il sito su GitHub Pages, con l'HTML minimizzato.
+#
+# Uso: Actions > Release > Run workflow, scrivi il nome della release e avvia.
+# Il workflow crea tag e release su main, minimizza il sito, lo allega alla
+# release come zip e lo pubblica su Pages.
+# Funziona anche con una release creata a mano dalla pagina Releases.
+#
+# Prima di usarlo: Settings > Pages > Build and deployment > Source = "GitHub Actions".
+# Da quel momento i push su main non aggiornano più il sito: lo aggiorna solo una release.
+# Nel repository il codice resta leggibile: la minimizzazione avviene solo qui.
+
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: "Nome della release (es. v1.2.0)"
+        required: true
+        type: string
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.create.outputs.tag }}
+    steps:
+      - name: Create release
+        id: create
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NAME: ${{ inputs.name }}
+        run: |
+          # Il tag è il nome senza spazi e caratteri non ammessi (es. "Capodanno 2027" -> "Capodanno-2027")
+          TAG=$(printf '%s' "$NAME" | sed -E 's/[[:space:]]+/-/g; s/[^A-Za-z0-9._-]//g; s/^[-.]+//; s/[-.]+$//')
+          if [ -z "$TAG" ]; then
+            echo "::error::Il nome \"$NAME\" non contiene caratteri utilizzabili per un tag."
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Esiste già una release con tag $TAG: scegli un altro nome."
+            exit 1
+          fi
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$NAME" --generate-notes
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: release
+    # Gira anche quando il job release è saltato (release creata a mano)
+    if: ${{ !cancelled() && (needs.release.result == 'success' || needs.release.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.release.outputs.tag || github.event.release.tag_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Minify
+        run: |
+          mkdir -p _site
+          # Copia tutto tranne i file nascosti (.git, .github, configurazioni, .sass-cache),
+          # README.md e i sorgenti Sass,
+          # poi minimizza ogni file HTML: nel repository il codice resta leggibile
+          tar --exclude='./.*' --exclude=./_site --exclude=./README.md --exclude=./assets/sass --exclude=.sass-cache -cf - . | tar -xf - -C _site
+          find _site -name '*.html' -print0 | while IFS= read -r -d '' f; do
+            npx --yes html-minifier-terser@7 \
+              --collapse-whitespace --conservative-collapse \
+              --remove-comments \
+              --minify-css true --minify-js true \
+              --remove-redundant-attributes \
+              --remove-script-type-attributes \
+              --remove-style-link-type-attributes \
+              --use-short-doctype \
+              -o "$f" "$f"
+          done
+          du -ab _site
+
+      - name: Attach site to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          (cd _site && zip -qr "../danielelolli-site-$TAG.zip" .)
+          gh release upload "$TAG" "danielelolli-site-$TAG.zip" --clobber
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v5
