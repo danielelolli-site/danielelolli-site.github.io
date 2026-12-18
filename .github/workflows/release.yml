@@ -98,7 +98,8 @@ jobs:
           # Minimizza anche i fogli di stile (quelli già .min.css restano come sono);
           # --inline none lascia gli @import al loro posto (Font Awesome e Google Fonts)
           find _site -name '*.css' ! -name '*.min.css' -print0 | while IFS= read -r -d '' f; do
-            npx --yes clean-css-cli@5 -O1 --inline none -o "$f" "$f"
+            # Lanciato dalla cartella del file, così i percorsi degli @import e degli url() non cambiano
+            (cd "$(dirname "$f")" && npx --yes clean-css-cli@5 -O1 --inline none -o "$(basename "$f")" "$(basename "$f")")
           done
           du -ab _site
 
